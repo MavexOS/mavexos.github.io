@@ -1,4 +1,4 @@
-MavexOS 0.0.49 (pre-release)
+MavexOS 0.0.50 (pre-release)
 
 1. Extract this zip.
 2. Open index.html (keep the other files next to it) in Chrome/Chromium/Edge or Firefox (double-click is fine).

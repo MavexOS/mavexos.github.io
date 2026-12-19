@@ -44,7 +44,9 @@
 
   /* ---- Asyncify scheduler: tasks suspend inside blocking imports and are resumed by pump() ---- */
   const AGAIN = 6, EPIPE = 64, AS_UNWIND = 1, AS_REWIND = 2, ASYNC_BUF = 1 << 20;
-  const S = { tasks: new Map(), cur: null, pumping: false, timer: 0, onIdle: null, ttys: [], cols: 80, rows: 24, busy: 0, gen: 0, fetches: {}, fetchSeq: 0, socks: {}, sockSeq: 0 };
+  const S = { tasks: new Map(), cur: null, pumping: false, timer: 0, onIdle: null, ttys: [], cols: 80, rows: 24, busy: 0, gen: 0, fetches: {}, fetchSeq: 0, socks: {}, sockSeq: 0, us: {}, usSeq: 0, gfx: {}, gfxSeq: 0 };
+  // Input from the page's compositor (web/gfx.js) arrives here: [type, a, b, c] records queued per surface.
+  globalThis.mavexGfxEvent = (id, t, a, b, c) => { const g = S.gfx[id]; if (g && g.q.length < 256) { g.q.push([t >>> 0, a >>> 0, b >>> 0, c >>> 0]); S.gen++; } };
   const newTtyState = () => ({ icanon: true, echo: true, isig: true, raw: false, rawBy: "", onOutput: null });
   S.ttys[0] = newTtyState();
   const ttyOf = (t) => (t.tty === undefined ? (t.tty = K.x.k_proc_tty(t.pid)) : t.tty);
@@ -63,6 +65,18 @@
     ex.asyncify_start_unwind(t.data);
     return 0;
   }
+  // Local stream sockets (AF_UNIX-like, by absolute path). A tab has no sockets, so these only connect programs inside
+  // MavexOS to each other: a listener per path, byte-stream connections with a 1 MiB buffer per direction. Handles of their own.
+  const US_CAP = 1 << 20;
+  function usClose(id) {
+    const h = S.us[id]; if (!h) return;
+    delete S.us[id];
+    if (h.kind === "l") for (const pid of h.pending) usClose(pid);
+    else if (h.peer && S.us[h.peer]) S.us[h.peer].peerClosed = true;
+    S.gen++;
+  }
+  const usQueued = (h) => h.q.reduce((n, c) => n + c.length, 0);
+  const usReady = (h) => h.kind === "l" ? h.pending.length > 0 : (h.q.length > 0 || h.peerClosed);
   function makeTask(pid, sync) { return { pid, sync, inst: null, asyncify: false, data: 0, blocked: false, rewinding: false, waitCond: null, wakeAt: 0, entry: null, done: true, onFinish: null, shell: false, killed: false, daemon: false, killCode: 130, cpu: 0, stopped: false, sigPending: 0, sigIgnore: 0 }; }
   function syncStats() {
     for (const t of S.tasks.values()) {
@@ -115,6 +129,8 @@
     // A process that died (killed or exited) must not leave requests running in the browser.
     for (const id in S.fetches) { const f = S.fetches[id]; if (!S.tasks.has(f.owner)) { try { f.ctl.abort(); } catch (_) {} delete S.fetches[id]; } }
     for (const id in S.socks) if (!S.tasks.has(S.socks[id].owner)) delete S.socks[id];
+    for (const id in S.us) if (S.us[id] && !S.tasks.has(S.us[id].owner)) usClose(Number(id));
+    for (const id in S.gfx) if (!S.tasks.has(S.gfx[id].owner)) { try { globalThis.mavexGfx && globalThis.mavexGfx.destroy(Number(id)); } catch (e) {} delete S.gfx[id]; }
     flushOutput();
     clearTimeout(S.timer);
     if (more) { S.timer = setTimeout(pump, 0); return; }
@@ -328,7 +344,7 @@
         if (r < 0) return -r;
         setU32(nout, copyOut(r, buf, bufLen)); return 0;
       },
-      fd_renumber() { return ENOSYS; },
+      fd_renumber(from, to) { return errOf(x.k_fd_renumber(pid, from, to)); },
       path_open(dirfd, _lookup, p, n, oflags, rights, _inh, fdflags, out) {
         const dir = (oflags & 2) !== 0;
         const read = dir || (rights & 0x4002n) !== 0n || (rights & 64n) === 0n;
@@ -359,7 +375,10 @@
         m8().set(staged(r), out); return 0;
       },
       path_filestat_set_times() { return 0; },
-      path_link() { return ENOSYS; },
+      path_link(d1, _flags, p1, n1, d2, p2, n2) {
+        const [[a, an], [b, bn]] = packed(readStr(p1, n1), readStr(p2, n2));
+        return errOf(x.k_path_link(pid, d1, a, an, d2, b, bn));
+      },
       sock_accept() { return ENOSYS; }, sock_recv() { return ENOSYS; }, sock_send() { return ENOSYS; }, sock_shutdown() { return ENOSYS; },
     };
   }
@@ -505,6 +524,115 @@
         if (outPort) dv().setUint32(outPort, m.from, true);
         return n;
       },
+      // Window surfaces. The page's compositor (web/gfx.js, globalThis.mavexGfx) shows each as a window. A program draws in its own
+      // memory and copies finished RGBA frames in with gfx_present; input comes back as 16-byte records [type, a, b, c] (u32 LE):
+      // 1 key down, 2 key up (a keyCode, b char code, c modifiers 1 shift 2 ctrl 4 alt 8 meta), 3 mouse move (a x, b y, c buttons),
+      // 4 mouse down, 5 mouse up (a x, b y, c button), 6 close request, 7 wheel (a x, b y, c deltaY as i32).
+      gfx_create(w, h, tp, tn) {
+        const g = globalThis.mavexGfx; if (!g) return -38;
+        if (w < 1 || h < 1 || w > 4096 || h > 4096) return -22;
+        const id = ++S.gfxSeq; S.gfx[id] = { owner: pid, w, h, q: [], deadline: 0 };
+        g.create(id, w, h, str(tp, tn)); return id;
+      },
+      gfx_title(id, tp, tn) { const s = S.gfx[id]; if (!s || s.owner !== pid) return -9; globalThis.mavexGfx.title(id, str(tp, tn)); return 0; },
+      gfx_present(id, ptr, len) {
+        const s = S.gfx[id]; if (!s || s.owner !== pid) return -9;
+        if (len !== s.w * s.h * 4) return -22;
+        globalThis.mavexGfx.present(id, m8().slice(ptr, ptr + len)); return 0;
+      },
+      gfx_poll(id, ptr, cap, ms) {
+        rewound(task);
+        const s = S.gfx[id]; if (!s || s.owner !== pid) return -9;
+        if (!s.q.length) {
+          if (!canBlock(task)) return -11;
+          const now = performance.now();
+          if (!s.deadline) s.deadline = ms > 0 ? now + ms : Infinity;
+          if (now < s.deadline) return block(task, () => !S.gfx[id] || s.q.length > 0 || performance.now() >= s.deadline, s.deadline === Infinity ? 0 : s.deadline);
+          s.deadline = 0; return -110;
+        }
+        s.deadline = 0;
+        let n = 0;
+        while (n < cap && s.q.length) { const e = s.q.shift(); for (let k = 0; k < 4; k++) dv().setUint32(ptr + n * 16 + k * 4, e[k], true); n++; }
+        return n;
+      },
+      gfx_destroy(id) { const s = S.gfx[id]; if (s && s.owner === pid) { try { globalThis.mavexGfx.destroy(id); } catch (e) {} delete S.gfx[id]; S.gen++; } return 0; },
+      us_listen(pp, pn) {
+        const path = str(pp, pn);
+        if (!path.startsWith("/")) return -22;
+        for (const k in S.us) if (S.us[k].kind === "l" && S.us[k].path === path) return -98;
+        const id = ++S.usSeq; S.us[id] = { kind: "l", owner: pid, path, pending: [], deadline: 0 }; return id;
+      },
+      us_connect(pp, pn) {
+        const path = str(pp, pn);
+        const l = Object.values(S.us).find((o) => o.kind === "l" && o.path === path);
+        if (!l || l.pending.length >= 16) return -111;
+        const c = ++S.usSeq, sv = ++S.usSeq;
+        S.us[c] = { kind: "c", owner: pid, peer: sv, q: [], peerClosed: false, deadline: 0 };
+        S.us[sv] = { kind: "c", owner: l.owner, peer: c, q: [], peerClosed: false, deadline: 0 };
+        l.pending.push(sv); S.gen++;
+        return c;
+      },
+      us_accept(id, ms) {
+        rewound(task);
+        const l = S.us[id]; if (!l || l.owner !== pid || l.kind !== "l") return -9;
+        if (!l.pending.length) {
+          if (!canBlock(task)) return -11;
+          const now = performance.now();
+          if (!l.deadline) l.deadline = ms > 0 ? now + ms : Infinity;
+          if (now < l.deadline) return block(task, () => !S.us[id] || l.pending.length > 0 || performance.now() >= l.deadline, l.deadline === Infinity ? 0 : l.deadline);
+          l.deadline = 0; return -110;
+        }
+        l.deadline = 0;
+        return l.pending.shift();
+      },
+      us_send(id, ptr, len) {
+        rewound(task);
+        const c = S.us[id]; if (!c || c.owner !== pid || c.kind !== "c") return -9;
+        const peer = S.us[c.peer];
+        if (!peer || c.peerClosed) return -32;
+        if (usQueued(peer) >= US_CAP) {
+          if (!canBlock(task)) return -11;
+          return block(task, () => !S.us[id] || !S.us[c.peer] || usQueued(S.us[c.peer]) < US_CAP, 0);
+        }
+        if (len > 0) peer.q.push(m8().slice(ptr, ptr + len));
+        S.gen++;
+        return len;
+      },
+      us_recv(id, ptr, len, ms) {
+        rewound(task);
+        const c = S.us[id]; if (!c || c.owner !== pid || c.kind !== "c") return -9;
+        if (!c.q.length) {
+          if (c.peerClosed) return 0;
+          if (!canBlock(task)) return -11;
+          const now = performance.now();
+          if (!c.deadline) c.deadline = ms > 0 ? now + ms : Infinity;
+          if (now < c.deadline) return block(task, () => !S.us[id] || c.q.length > 0 || c.peerClosed || performance.now() >= c.deadline, c.deadline === Infinity ? 0 : c.deadline);
+          c.deadline = 0; return -110;
+        }
+        c.deadline = 0;
+        let n = 0;
+        while (n < len && c.q.length) {
+          const chunk = c.q[0], take = Math.min(len - n, chunk.length);
+          m8().set(chunk.subarray(0, take), ptr + n); n += take;
+          if (take === chunk.length) c.q.shift(); else c.q[0] = chunk.subarray(take);
+        }
+        S.gen++;
+        return n;
+      },
+      // Waits until one of `count` handles (u32 array at ptr) is readable (listener: connection pending; stream: data or EOF).
+      // Returns a bitmask of the ready ones (first 31 handles), or -110 on timeout.
+      us_wait(ptr, count, ms) {
+        rewound(task);
+        const ids = []; for (let k = 0; k < Math.min(count, 31); k++) ids.push(dv().getUint32(ptr + 4 * k, true));
+        const mask = () => { let m = 0; ids.forEach((i, k) => { const h = S.us[i]; if (h && h.owner === pid && usReady(h)) m |= 1 << k; }); return m; };
+        const m = mask(); if (m) { task.usd = 0; return m; }
+        if (!canBlock(task)) return -11;
+        const now = performance.now();
+        if (!task.usd) task.usd = ms > 0 ? now + ms : Infinity;
+        if (now < task.usd) return block(task, () => mask() !== 0 || performance.now() >= task.usd, task.usd === Infinity ? 0 : task.usd);
+        task.usd = 0; return -110;
+      },
+      us_close(id) { const h = S.us[id]; if (h && h.owner === pid) usClose(id); return 0; },
       sock_close(id) { const s = S.socks[id]; if (s && s.owner === pid) delete S.socks[id]; return 0; },
       // Background services (started by init, not by a login shell) never own the terminal: letting them
       // set the foreground group would steal Ctrl+C from whatever the user is running.
